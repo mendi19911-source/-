@@ -1,0 +1,88 @@
+name: Rental system agent
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "Phase: explore / spec / rebuild / all"
+        required: true
+        default: explore
+        type: choice
+        options: [explore, spec, rebuild, all]
+      sessions:
+        description: "Max sessions"
+        default: "3"
+      turns:
+        description: "Max turns per session"
+        default: "60"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rental-agent
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Refuse to run in a public repository
+        if: ${{ !github.event.repository.private }}
+        run: |
+          echo "::error::This repository is public. Make it private first (Settings > General > Danger Zone > Change visibility)."
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        working-directory: rental-agent
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Restore results from previous runs
+        run: |
+          if git fetch origin rental-agent-output 2>/dev/null; then
+            mkdir -p rental-agent/output
+            git --work-tree=rental-agent/output checkout origin/rental-agent-output -- . || true
+            git reset -q
+          fi
+
+      - name: Run agent
+        working-directory: rental-agent
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TARGET_URL: ${{ secrets.TARGET_URL }}
+          TARGET_USERNAME: ${{ secrets.TARGET_USERNAME }}
+          TARGET_PASSWORD: ${{ secrets.TARGET_PASSWORD }}
+          HEADED: "false"
+          ALLOW_WRITES: "false"
+        run: python main.py "${{ inputs.phase }}" --sessions "${{ inputs.sessions }}" --turns "${{ inputs.turns }}"
+
+      - name: Save results to branch rental-agent-output
+        if: always()
+        run: |
+          [ -d rental-agent/output ] || exit 0
+          cd rental-agent/output
+          git init -q -b rental-agent-output
+          git config user.name "rental-agent"
+          git config user.email "rental-agent@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Agent results: ${{ inputs.phase }} (run ${{ github.run_number }})" || exit 0
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" rental-agent-output
+
+      - name: Upload output as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rental-agent-output-${{ github.run_number }}
+          path: rental-agent/output
+          retention-days: 14
